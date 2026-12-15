@@ -1,5 +1,6 @@
 import html
 import json
+import re
 
 import folium
 import pandas as pd
@@ -10,26 +11,8 @@ from streamlit_folium import st_folium
 
 
 OVERPASS_URL = "https://overpass-api.de/api/interpreter"
-REGIONS_FRANCAISES = (
-    "Auvergne-Rhône-Alpes",
-    "Bourgogne-Franche-Comté",
-    "Bretagne",
-    "Centre-Val de Loire",
-    "Corse",
-    "Grand Est",
-    "Guadeloupe",
-    "Guyane",
-    "Hauts-de-France",
-    "Île-de-France",
-    "La Réunion",
-    "Martinique",
-    "Mayotte",
-    "Normandie",
-    "Nouvelle-Aquitaine",
-    "Occitanie",
-    "Pays de la Loire",
-    "Provence-Alpes-Côte d'Azur",
-)
+DEPARTMENTS_URL = "https://geo.api.gouv.fr/departements"
+DEPARTMENT_CODE_PATTERN = re.compile(r"(?:\d{2,3}|2[AB])")
 
 st.set_page_config(
     page_title="Atlas des lieux sacrés",
@@ -38,19 +21,19 @@ st.set_page_config(
 )
 
 
-def build_overpass_query(region):
-    region_name = json.dumps(region, ensure_ascii=False)
+def build_overpass_query(department_code):
+    department_code = json.dumps(department_code, ensure_ascii=False)
     return f"""
-[out:json][timeout:90];
-area["boundary"="administrative"]["admin_level"="4"]["name"={region_name}]->.region;
+[out:json][timeout:60];
+area["boundary"="administrative"]["admin_level"="6"]["ref:INSEE"={department_code}]->.department;
 (
-  nwr["amenity"="place_of_worship"](area.region);
-  nwr["building"~"^(cathedral|chapel|church|mosque|shrine|synagogue|temple)$"](area.region);
-  nwr["historic"~"^(monastery|wayside_shrine|wayside_cross|church)$"](area.region);
-  nwr["natural"="cave_entrance"]["religion"](area.region);
-  nwr["natural"="cave_entrance"]["sacred"](area.region);
-  nwr["historic"="archaeological_site"]["religion"](area.region);
-  nwr["historic"="archaeological_site"]["sacred"](area.region);
+  nwr["amenity"="place_of_worship"](area.department);
+  nwr["building"~"^(cathedral|chapel|church|mosque|shrine|synagogue|temple)$"](area.department);
+  nwr["historic"~"^(monastery|wayside_shrine|wayside_cross|church)$"](area.department);
+  nwr["natural"="cave_entrance"]["religion"](area.department);
+  nwr["natural"="cave_entrance"]["sacred"](area.department);
+  nwr["historic"="archaeological_site"]["religion"](area.department);
+  nwr["historic"="archaeological_site"]["sacred"](area.department);
 );
 out center tags;
 """
@@ -92,12 +75,36 @@ def classify_site(tags):
     return religion_labels.get(tags.get("religion"), "Lieu de culte")
 
 
+@st.cache_data(ttl=24 * 60 * 60, show_spinner=False)
+def fetch_departments():
+    response = requests.get(
+        DEPARTMENTS_URL,
+        params={"fields": "nom,code", "format": "json"},
+        timeout=(5, 10),
+    )
+    response.raise_for_status()
+    payload = response.json()
+    if not isinstance(payload, list):
+        raise ValueError("La liste des départements reçue est invalide.")
+
+    departments = [
+        (item["nom"], item["code"])
+        for item in payload
+        if isinstance(item, dict)
+        and isinstance(item.get("nom"), str)
+        and isinstance(item.get("code"), str)
+    ]
+    if not departments:
+        raise ValueError("Aucun département n'a été reçu.")
+    return sorted(departments, key=lambda department: department[0].casefold())
+
+
 @st.cache_data(ttl=6 * 60 * 60, show_spinner=False)
-def fetch_religious_sites(region):
+def fetch_religious_sites(department_code):
     response = requests.post(
         OVERPASS_URL,
-        data={"data": build_overpass_query(region)},
-        timeout=(15, 120),
+        data={"data": build_overpass_query(department_code)},
+        timeout=(10, 75),
         headers={"User-Agent": "AtlasLieuxSacres/1.0 (Streamlit)"},
     )
     response.raise_for_status()
@@ -202,7 +209,7 @@ st.markdown(
     """
 <section class="hero">
     <h1>🕊️ Atlas des lieux sacrés</h1>
-    <p>Explorez les édifices et lieux de culte répertoriés dans une région entière.</p>
+    <p>Explorez les édifices et lieux de culte répertoriés, département par département.</p>
 </section>
 """,
     unsafe_allow_html=True,
@@ -213,25 +220,87 @@ st.write(
     "explicitement signalés comme sacrés sur OpenStreetMap."
 )
 
-with st.form("regional-search"):
-    region = st.selectbox("Région à explorer", REGIONS_FRANCAISES)
+try:
+    departments = fetch_departments()
+except (requests.exceptions.RequestException, ValueError):
+    departments = []
+
+with st.form("department-search"):
+    if departments:
+        department_name, department_code = st.selectbox(
+            "Département à explorer",
+            departments,
+            index=next(
+                (
+                    index
+                    for index, (_, code) in enumerate(departments)
+                    if code == "75"
+                ),
+                0,
+            ),
+            format_func=lambda department: (
+                f"{department[0]} ({department[1]})"
+            ),
+        )
+    else:
+        st.info(
+            "La liste des départements est momentanément indisponible. "
+            "Vous pouvez saisir directement un code."
+        )
+        department_code = st.text_input(
+            "Code du département",
+            placeholder="Ex. 75, 2A, 971",
+        ).strip().upper()
+        department_name = ""
     submitted = st.form_submit_button(
-        "🔎 Explorer la région",
+        "🔎 Explorer le département",
         use_container_width=True,
     )
 
 if submitted:
-    try:
-        with st.spinner(f"Recherche des lieux répertoriés en {region}…"):
-            st.session_state["sites"] = fetch_religious_sites(region)
-            st.session_state["sites_region"] = region
-    except (requests.exceptions.RequestException, ValueError) as exc:
-        st.error(f"Recherche impossible : {exc}")
+    if not DEPARTMENT_CODE_PATTERN.fullmatch(department_code):
+        st.error("Code invalide. Saisissez un code comme 75, 2A ou 971.")
+    else:
+        try:
+            with st.spinner(
+                f"Recherche des lieux répertoriés dans le département "
+                f"{department_name or department_code}…"
+            ):
+                st.session_state["sites"] = fetch_religious_sites(department_code)
+                st.session_state["sites_department"] = (
+                    department_name,
+                    department_code,
+                )
+        except requests.exceptions.Timeout:
+            st.error(
+                "Le service OpenStreetMap met trop de temps à répondre pour ce "
+                "département. Réessayez dans quelques instants; les résultats "
+                "déjà affichés sont conservés."
+            )
+        except requests.exceptions.RequestException as exc:
+            status_code = (
+                f" (HTTP {exc.response.status_code})"
+                if exc.response is not None
+                else ""
+            )
+            st.error(
+                "Le service OpenStreetMap est momentanément indisponible"
+                f"{status_code}. Réessayez dans quelques instants; les résultats "
+                "déjà affichés sont conservés."
+            )
+        except ValueError as exc:
+            st.error(f"Réponse invalide du service OpenStreetMap : {exc}")
 
 sites = st.session_state.get("sites")
-sites_region = st.session_state.get("sites_region")
-if isinstance(sites, pd.DataFrame) and sites_region:
-    st.subheader(sites_region)
+sites_department = st.session_state.get("sites_department")
+if isinstance(sites, pd.DataFrame) and sites_department:
+    department_name, department_code = sites_department
+    department_label = (
+        f"{department_name} ({department_code})"
+        if department_name
+        else f"Département {department_code}"
+    )
+    st.subheader(department_label)
     metric, detail = st.columns([1, 3])
     with metric:
         st.metric("Lieux trouvés", f"{len(sites):,}".replace(",", " "))
@@ -239,7 +308,7 @@ if isinstance(sites, pd.DataFrame) and sites_region:
         if sites.empty:
             st.info(
                 "Aucun lieu correspondant n'a été trouvé dans les données "
-                "OpenStreetMap pour cette région."
+                "OpenStreetMap pour ce département."
             )
         else:
             st.caption(
