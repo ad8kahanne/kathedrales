@@ -3,6 +3,7 @@ import re
 import threading
 import time
 import unicodedata
+from urllib.parse import quote
 import pandas as pd
 import requests
 import streamlit as st
@@ -549,6 +550,17 @@ def classify_site(tags):
     if tags.get("heritage") or tags.get("ref:mhs"):
         return "Monument protégé"
     return "Lieu patrimonial"
+
+
+def google_maps_url(name, lat, lon, commune=""):
+    """Lien Google Maps : recherche du nom du lieu centrée sur ses coordonnées
+    (pour tomber sur la bonne fiche, avec avis et photos) ; sans nom, simple
+    épingle à l'emplacement exact."""
+    name = (name or "").strip()
+    if not name:
+        return f"https://www.google.com/maps/search/?api=1&query={lat},{lon}"
+    query = f"{name} {commune}".strip() if commune else name
+    return f"https://www.google.com/maps/search/{quote(query, safe='')}/@{lat},{lon},18z"
 
 
 # --- Récupération des données (APIs) ---
@@ -1589,16 +1601,30 @@ if "sites" in st.session_state:
                 if site_name
                 else ""
             )
+            place_commune = row["Commune"] or (
+                "" if meta.get("include_neighbors") else meta.get("commune", "")
+            )
+            gmaps_url = html.escape(
+                google_maps_url(site_name, row["Latitude"], row["Longitude"], place_commune),
+                quote=True,
+            )
             popup_html = f"""
-            <div style="font-family: 'Segoe UI', sans-serif; min-width: 210px;">
+            <div style="font-family: 'Segoe UI', sans-serif; min-width: 230px;">
                 <h4 style="margin:0 0 6px 0; color:#0b2545;">{display_name}</h4>
                 {type_detail}
                 <p style="margin:0; font-size: 0.9em; color: #3d5a80;">{html.escape(row['Catégories'])}</p>
                 <hr style="margin: 8px 0; border:none; height:2px; background:linear-gradient(90deg,#7cc8ff,#2b7de9);">
-                <a href="{row['OpenStreetMap']}" target="_blank"
-                   style="display:inline-block; padding:6px 12px; border-radius:10px;
-                          background:linear-gradient(135deg,#0b2545,#2b7de9); color:#ffffff;
-                          text-decoration:none; font-weight:600; font-size:0.85em;">
+                <a href="{gmaps_url}" target="_blank" rel="noopener"
+                   style="display:block; text-align:center; padding:9px 12px; border-radius:12px;
+                          background:linear-gradient(135deg,#0b2545,#1560c4 60%,#4a9bff); color:#ffffff;
+                          text-decoration:none; font-weight:700; font-size:0.9em;
+                          box-shadow:0 6px 16px rgba(21,96,196,0.35);">
+                   ⭐ Avis et photos sur Google Maps ↗
+                </a>
+                <a href="{row['OpenStreetMap']}" target="_blank" rel="noopener"
+                   style="display:block; text-align:center; margin-top:6px; padding:5px 10px;
+                          border-radius:10px; border:1.5px solid #7cc8ff; color:#0b2545;
+                          text-decoration:none; font-weight:600; font-size:0.8em;">
                    Voir sur OpenStreetMap ↗
                 </a>
             </div>
